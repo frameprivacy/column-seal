@@ -8,6 +8,7 @@ import {
   randomToken,
   safeEqual,
   sha256,
+  type IdentifierKind,
 } from "../src/index.js";
 
 describe("normalizeIdentifier", () => {
@@ -42,6 +43,34 @@ describe("normalizeIdentifier", () => {
     expect(() => domainHostname("http://user@example.com")).toThrow("not a domain");
     expect(() => domainHostname("   ")).toThrow("not a domain");
     expect(() => domainHostname("exa mple.com")).toThrow("not a domain");
+  });
+
+  it("rejects hosts that collapse to the wrong name or fail to stay canonical", () => {
+    expect(domainHostname("example.com.")).toBe("example.com");
+    expect(domainHostname("example.com..")).toBe("example.com");
+    expect(domainHostname("https://Example.com./x")).toBe("example.com");
+    expect(domainHostname(domainHostname("example.com..."))).toBe("example.com");
+    expect(domainHostname("example%2ecom")).toBe("example.com");
+    expect(domainHostname("https://example.com/a%20b?x=1")).toBe("example.com");
+    expect(domainHostname("münchen.de")).toBe("xn--mnchen-3ya.de");
+    // "example.com\evil.com" used to return "example.com"; ".." used to return "."
+    for (const bad of [
+      "..",
+      "...",
+      ".",
+      "sub..example.com",
+      ".example.com",
+      "example.com\\evil.com",
+      "http://good.com\\.evil.com",
+      "%68%74%74%70://evil.com",
+      "example.com%5cevil.com",
+      "example%252ecom",
+      "example%",
+      "http://?x",
+      "ex\u0000ample.com",
+    ]) {
+      expect(() => domainHostname(bad), bad).toThrow("not a domain");
+    }
   });
 
   it("handles other schemes, trailing dots and unparsable hosts (#13)", () => {
@@ -88,6 +117,20 @@ describe("normalizeIdentifier", () => {
     expect(normalizeIdentifier("name", decomposed, { nfc: true })).toBe(decomposed.normalize("NFC"));
   });
 
+  it("refuses lone surrogates and unknown kinds instead of altering the value", () => {
+    expect(() => canonicalPhone("\uD8006045550123")).toThrow(/phone is not well-formed/);
+    expect(() => domainHostname("ex\uD800ample.com")).toThrow(/domain is not well-formed/);
+    expect(() => normalizeIdentifier("email", "\uD800@x.com")).toThrow(/identifier is not well-formed/);
+    expect(() => normalizeIdentifier("name", "Ada\uD800")).toThrow(/identifier is not well-formed/);
+    expect(() => maskIdentifier("name", "\uD800")).toThrow(/identifier is not well-formed/);
+    expect(() => lookupKey("name", "Ada\uD800")).toThrow(/identifier is not well-formed/);
+    const kind = "nope" as IdentifierKind;
+    expect(() => normalizeIdentifier(kind, "Ada")).toThrow("unknown identifier kind: nope");
+    expect(() => maskIdentifier(kind, "Ada")).toThrow("unknown identifier kind: nope");
+    expect(() => lookupKey(kind, "Ada")).toThrow("unknown identifier kind: nope");
+    expect(normalizeIdentifier("email", "Ada@Example.com")).toBe("ada@example.com");
+  });
+
   it("allows overriding the phone and domain rules", () => {
     const opts = { phone: (s: string) => `tel:${s}`, domain: (s: string) => s.toUpperCase() };
     expect(normalizeIdentifier("phone", " 123 ", opts)).toBe("tel:123");
@@ -100,6 +143,10 @@ describe("lookupKey", () => {
     expect(lookupKey("name", "Ada Lovelace")).toBe("ada lovelace");
     expect(lookupKey("address", "1 Main St")).toBe("1 main st");
     expect(lookupKey("username", "Mixed")).toBe("Mixed");
+    expect(lookupKey("email", "A@B.c")).toBe("A@B.c");
+    expect(lookupKey("phone", "+16045550123")).toBe("+16045550123");
+    expect(lookupKey("domain", "example.com")).toBe("example.com");
+    expect(lookupKey("birthdate", "1990-01-02")).toBe("1990-01-02");
   });
 });
 
@@ -152,6 +199,12 @@ describe("tokens", () => {
 
   it("hashes with SHA-256", () => {
     expect(sha256("abc").toString("hex")).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    const bytes = Buffer.from("xxabcyy");
+    expect(sha256(bytes.subarray(2, 5)).equals(sha256(Buffer.from("abc")))).toBe(true);
+    // lone surrogates used to hash as U+FFFD, so "\uD800" and "\uDBFF" collided
+    expect(() => sha256("\uD800")).toThrow(/value is not well-formed/);
+    expect(() => sha256("\uDBFF")).toThrow(/value is not well-formed/);
+    expect(sha256("\uFFFD").equals(sha256("abc"))).toBe(false);
   });
 
   it("compares in constant time and tolerates different lengths", () => {

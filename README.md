@@ -5,7 +5,7 @@
 
 **Encrypt database columns in Node.js with versioned AES-256-GCM envelopes, painless key rotation, and HMAC blind indexes for lookups.**
 
-Zero runtime dependencies. Built on `node:crypto`. Under 400 lines of TypeScript, comments included.
+Zero runtime dependencies. Built on `node:crypto`.
 
 ## Why this exists
 
@@ -112,24 +112,24 @@ const candidates = seal.lookupHashes("contacts:email", key); // active version f
 
 ### Keyrings
 
-| Function                                 | Description                                                                                                                                                                           |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `createKeyring({ keys, active, name? })` | Validates and freezes a keyring. `keys` is an object or `Map` of version (1–65535) to base64 string or bytes; each must be 32 bytes (strings: canonical padded base64, nothing else). |
-| `parseKeyring(list, active, name?)`      | Parses `"1:<base64>,2:<base64>"` plus an active version string, e.g. from `process.env`.                                                                                              |
+| Function                                 | Description                                                                                                                                                                                                                                      |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `createKeyring({ keys, active, name? })` | Validates and freezes a keyring. `keys` is an object or `Map` of version (1-65535) to a base64 string or a 32-byte `Uint8Array` (a subarray is fine; other typed arrays are rejected). Strings must be canonical padded base64 and nothing else. |
+| `parseKeyring(list, active, name?)`      | Parses `"1:<base64>,2:<base64>"` plus an active version string, e.g. from `process.env`.                                                                                                                                                         |
 
 ### `createSeal({ encryption, hmac? })` → `Seal`
 
-| Member                                                   | Description                                                                                                   |
-| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `encrypt(plaintext, aad)`                                | String (UTF-8) or bytes → `Buffer` envelope, using the active key.                                            |
-| `decrypt(envelope, aad)`                                 | Envelope → string. Throws on unknown key, wrong AAD, or any tampering.                                        |
-| `decryptBytes(envelope, aad)`                            | Envelope → `Buffer`.                                                                                          |
-| `encryptJson(value, aad)` / `decryptJson(envelope, aad)` | JSON helpers. `decryptJson` returns `unknown`; validate it at the call site.                                  |
-| `needsRotation(envelope)`                                | `true` if written with a non-active key.                                                                      |
-| `rotate(envelope, aad)`                                  | Re-encrypts with the active key (no-op copy if already current).                                              |
-| `lookupHash(domain, value, version?)`                    | HMAC-SHA256 of `domain NUL value`. Deterministic per key and domain. `domain` must be non-empty, without NUL. |
-| `lookupHashes(domain, value)`                            | The hash under every loaded HMAC key, active first.                                                           |
-| `activeKeyVersion` / `activeHmacVersion`                 | Versions new writes use.                                                                                      |
+| Member                                                   | Description                                                                                                                       |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| `encrypt(plaintext, aad)`                                | String (UTF-8) or bytes → `Buffer` envelope, using the active key.                                                                |
+| `decrypt(envelope, aad)`                                 | Envelope → string. Throws on unknown key, wrong AAD, or any tampering.                                                            |
+| `decryptBytes(envelope, aad)`                            | Envelope → `Buffer`.                                                                                                              |
+| `encryptJson(value, aad)` / `decryptJson(envelope, aad)` | JSON helpers. `decryptJson` returns `unknown`; validate it at the call site.                                                      |
+| `needsRotation(envelope)`                                | `true` if the header names a non-active key. Does not decrypt.                                                                    |
+| `rotate(envelope, aad)`                                  | Re-encrypts with the active key. If it is already current, returns a copy of the same bytes. Verifies the tag and AAD either way. |
+| `lookupHash(domain, value, version?)`                    | HMAC-SHA256 of `domain NUL value`. Deterministic per key and domain. `domain` must be non-empty, without NUL.                     |
+| `lookupHashes(domain, value)`                            | The hash under every loaded HMAC key, active first.                                                                               |
+| `activeKeyVersion` / `activeHmacVersion`                 | Versions new writes use.                                                                                                          |
 
 ### Helpers
 
@@ -140,8 +140,8 @@ const candidates = seal.lookupHashes("contacts:email", key); // active version f
 | `normalizeIdentifier(kind, raw, options?)`                | Canonical form (Unicode NFC first) for `email`, `phone`, `username`, `domain`, `name`, `address`, `birthdate`. Override `phone` / `domain` rules via `options`; `nfc: false` keeps 0.1.0 hashes. |
 | `lookupKey(kind, normalized)`                             | Folds case for free-text kinds before hashing.                                                                                                                                                   |
 | `maskIdentifier(kind, normalized)`                        | Display hint, e.g. `"+1 (604) •••-••12"`.                                                                                                                                                        |
-| `canonicalPhone(raw)` / `domainHostname(raw)`             | The default phone and domain rules.                                                                                                                                                              |
-| `sha256(value)`, `randomToken(bytes?)`, `safeEqual(a, b)` | Token helpers: hash high-entropy secrets, mint URL-safe tokens (16 to 1024 bytes), compare in constant time.                                                                                     |
+| `canonicalPhone(raw)` / `domainHostname(raw)`             | The default phone and domain rules. `domainHostname` drops every trailing dot, and rejects backslashes, empty labels, and percent-encoding that is not a plain hostname.                         |
+| `sha256(value)`, `randomToken(bytes?)`, `safeEqual(a, b)` | Token helpers: hash high-entropy secrets (lone surrogates throw), mint URL-safe tokens (16 to 1024 bytes), compare in constant time.                                                             |
 
 ### Envelope format
 
@@ -165,6 +165,7 @@ Read these before relying on it:
   hash without the HMAC key, but low-entropy values (birthdates, short usernames) are still guessable by someone who
   holds the key. Use a distinct `domain` per column and keep the HMAC keyring separate from the encryption keyring.
 - **Random IVs and AES-GCM limits.** Each key should encrypt well under 2³² values. Rotate long before that.
+- **The key version is not inside the GCM tag.** Format `0x01` is unchanged, so rows written by 0.2.0 still decrypt. `needsRotation` reads those two header bytes and does not authenticate them. `decrypt` and `rotate` still require a valid tag and the same AAD, so a modified ciphertext is not returned as plaintext.
 - **No search beyond equality.** No prefix, range or fuzzy search on encrypted columns.
 - **`canonicalPhone` is deliberately simple** (it assumes `+1` for 10-digit numbers). Pass a libphonenumber-based
   rule through `options.phone` for international data.
@@ -176,7 +177,7 @@ Read these before relying on it:
 
 ```sh
 npm ci
-npm run lint && npm run typecheck && npm test
+npm run format:check && npm run lint && npm run typecheck && npm run build && npm test
 ```
 
 ## License

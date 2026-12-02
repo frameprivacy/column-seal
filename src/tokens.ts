@@ -1,10 +1,21 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { utf8 } from "./text.js";
 
 /**
  * Unkeyed SHA-256. Fine for high-entropy random secrets (session, invite, share-link tokens) where a keyed hash adds
  * nothing. Do not use it for guessable values like emails; use a lookup hash instead.
+ *
+ * @throws If `value` is a string with a lone surrogate. Those used to hash as U+FFFD, so different strings collided.
  */
-export const sha256 = (value: string | Uint8Array): Buffer => createHash("sha256").update(value).digest();
+export function sha256(value: string | Uint8Array): Buffer {
+  if (typeof value !== "string") return createHash("sha256").update(value).digest();
+  const bytes = utf8(value, "value");
+  try {
+    return createHash("sha256").update(bytes).digest();
+  } finally {
+    bytes.fill(0);
+  }
+}
 
 const MIN_TOKEN_BYTES = 16;
 const MAX_TOKEN_BYTES = 1024;

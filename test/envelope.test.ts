@@ -84,6 +84,28 @@ describe("encrypt / decrypt", () => {
     expect(blob.length).toBe(MIN_ENVELOPE_BYTES + 3);
   });
 
+  it("returns ciphertext and plaintext outside Node's shared Buffer pool", () => {
+    const secret = Buffer.from("secret-value");
+    const blob = seal.encrypt(secret, ctx);
+    expect(secret.toString()).toBe("secret-value");
+    expect(blob.byteOffset).toBe(0);
+    expect(blob.buffer.byteLength).toBe(blob.length);
+    const plain = seal.decryptBytes(blob, ctx);
+    expect(plain.byteOffset).toBe(0);
+    expect(plain.buffer.byteLength).toBe(plain.length);
+    expect(plain.toString()).toBe("secret-value");
+  });
+
+  it("decrypts a ciphertext written with the 0.2.0 layout", () => {
+    const vector = createSeal({ encryption: createKeyring({ keys: { 1: Buffer.alloc(32, 7) }, active: 1 }) });
+    const envelope = Buffer.from(
+      "010001010101010101010101010101b0e3eb133effd0cdce9663f6affeed5c1785e8f7f5c78d63a1b8b90f13581d",
+      "hex",
+    );
+    expect(keyVersionOf(envelope)).toBe(1);
+    expect(vector.decrypt(envelope, "contacts.email:user-1")).toBe("ada@example.com");
+  });
+
   it("rejects a different AAD (value moved to another row, column or owner)", () => {
     const blob = seal.encrypt("secret", ctx);
     expect(() => seal.decrypt(blob, aad("contacts", "email", "user-2"))).toThrow();
@@ -113,6 +135,13 @@ describe("encrypt / decrypt", () => {
     const blob = new Uint8Array(seal.encrypt("plain", ctx));
     expect(seal.decrypt(blob, ctx)).toBe("plain");
   });
+
+  it("encrypts a Uint8Array view without reading bytes outside it or wiping it", () => {
+    const raw = Buffer.from("----hello----");
+    const view = raw.subarray(4, 9);
+    expect(seal.decrypt(seal.encrypt(view, ctx), ctx)).toBe("hello");
+    expect(raw.toString()).toBe("----hello----");
+  });
 });
 
 describe("key rotation", () => {
@@ -141,6 +170,17 @@ describe("key rotation", () => {
     const out = after.rotate(current, ctx);
     expect(out.equals(current)).toBe(true);
     expect(out).not.toBe(current);
+    expect(out.byteOffset).toBe(0);
+    expect(out.buffer.byteLength).toBe(out.length);
+  });
+
+  it("checks the tag and AAD when the envelope is already on the active key", () => {
+    const current = after.encrypt("fine", ctx);
+    expect(() => after.rotate(current, "other")).toThrow();
+    const tampered = Buffer.from(current);
+    tampered[tampered.length - 1] = (tampered[tampered.length - 1] ?? 0) ^ 0xff;
+    expect(() => after.rotate(tampered, ctx)).toThrow();
+    expect(after.decrypt(current, ctx)).toBe("fine");
   });
 
   it("refuses to rotate with the wrong AAD", () => {
@@ -283,6 +323,29 @@ describe("keyrings", () => {
     const aliased: Record<string, Buffer> = { 1: k1, "01": k2 };
     expect(() => createKeyring({ keys: aliased, active: 1 })).toThrow(/integer from 1 to 65535/);
     expect(createKeyring({ keys: { "7": k1, 1000: k2 }, active: 7 }).keys.size).toBe(2);
+  });
+
+  it("rejects key material that is not a 32-byte Uint8Array, and keeps subarray views intact", () => {
+    // length 32, but 64 bytes wide: Buffer#set used to keep one truncated byte per element
+    expect(() => createKeyring({ keys: { 1: new Uint16Array(32) as unknown as Uint8Array }, active: 1 })).toThrow(
+      "keyring: key 1 must be bytes",
+    );
+    expect(() =>
+      createKeyring({
+        keys: { 1: Array.from({ length: 32 }, () => 256) as unknown as Uint8Array },
+        active: 1,
+      }),
+    ).toThrow("keyring: key 1 must be bytes");
+    const raw = new Uint8Array(80);
+    raw.set(k1, 16);
+    const view = raw.subarray(16, 48);
+    expect(view.byteLength).toBe(32);
+    expect(view.byteOffset).not.toBe(0);
+    const loaded = createKeyring({ keys: { 1: view }, active: 1 }).keys.get(1);
+    expect(loaded?.equals(k1)).toBe(true);
+    expect(loaded?.byteOffset).toBe(0);
+    expect(loaded?.buffer.byteLength).toBe(32);
+    expect(Buffer.compare(raw.subarray(16, 48), k1)).toBe(0);
   });
 
   it("validates sizes, versions and the active key", () => {
