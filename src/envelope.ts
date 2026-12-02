@@ -1,5 +1,6 @@
 import { createCipheriv, createDecipheriv, createHmac, randomBytes } from "node:crypto";
 import { snapshotKeyring, type Keyring } from "./keyring.js";
+import { utf8 } from "./text.js";
 
 /** Format byte at offset 0 of every envelope. */
 export const FORMAT_VERSION = 0x01;
@@ -9,14 +10,29 @@ const HEADER = 3;
 const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /**
- * UTF-8 bytes of a string, refusing strings with lone surrogates. `Buffer.from` would silently replace them with
- * U+FFFD, so different strings would encrypt, bind or hash as the same bytes.
+ * Copies `chunks` into one buffer outside Node's shared pool, then wipes the inputs.
+ * `Buffer.concat` of a small value is served from that pool, which would leave plaintext or ciphertext next to
+ * unrelated allocations. `Buffer.alloc` is a dedicated zero-filled block.
  */
-function utf8(value: string, what: string): Buffer {
-  if (!(value as string & { isWellFormed(): boolean }).isWellFormed()) {
-    throw new TypeError(`${what} is not well-formed Unicode (lone surrogate)`);
+function concatUnpooled(chunks: readonly Buffer[]): Buffer {
+  const joined = Buffer.concat(chunks);
+  try {
+    const out = Buffer.alloc(joined.byteLength);
+    out.set(joined);
+    return out;
+  } finally {
+    joined.fill(0);
+    for (const chunk of chunks) {
+      if (chunk !== joined) chunk.fill(0);
+    }
   }
-  return Buffer.from(value, "utf8");
+}
+
+/** A dedicated copy of `src`. Does not wipe `src` (it may be the caller's envelope). */
+function copyOut(src: Uint8Array): Buffer {
+  const out = Buffer.alloc(src.byteLength);
+  out.set(src);
+  return out;
 }
 /** Smallest possible envelope: header + IV + tag, with an empty ciphertext. */
 export const MIN_ENVELOPE_BYTES = HEADER + IV_LEN + TAG_LEN;
@@ -50,7 +66,11 @@ export interface Seal {
   decryptJson(envelope: Uint8Array, aad: string): unknown;
   /** True when the envelope was written with a key other than the active one and should be re-encrypted. */
   needsRotation(envelope: Uint8Array): boolean;
-  /** Re-encrypts with the active key. Returns the input unchanged when it already uses the active key. */
+  /**
+   * Re-encrypts with the active key. Returns a copy of the same bytes when the envelope already uses the active key.
+   * The auth tag and AAD are verified either way, so a wrong context or a tampered ciphertext throws instead of being
+   * copied through.
+   */
   rotate(envelope: Uint8Array, aad: string): Buffer;
   /**
    * Keyed HMAC-SHA256 for equality search and dedupe on encrypted values ("blind index").
@@ -133,13 +153,21 @@ export function createSeal(options: SealOptions): Seal {
     const key = keyFor(encryption, encryption.active, "encryption");
     const iv = randomBytes(IV_LEN);
     const cipher = createCipheriv("aes-256-gcm", key, iv);
-    cipher.setAAD(utf8(context, "aad"));
-    const data = typeof plaintext === "string" ? utf8(plaintext, "plaintext") : plaintext;
-    const body = Buffer.concat([cipher.update(data), cipher.final()]);
-    const header = Buffer.alloc(HEADER);
-    header.writeUInt8(FORMAT_VERSION, 0);
-    header.writeUInt16BE(encryption.active, 1);
-    return Buffer.concat([header, iv, cipher.getAuthTag(), body]);
+    const aadBytes = utf8(context, "aad");
+    // Only the copy we made from a string is wiped. Caller-owned bytes are left alone.
+    const encoded = typeof plaintext === "string" ? utf8(plaintext, "plaintext") : undefined;
+    const data = encoded ?? plaintext;
+    try {
+      cipher.setAAD(aadBytes);
+      const body = concatUnpooled([cipher.update(data), cipher.final()]);
+      const header = Buffer.alloc(HEADER);
+      header.writeUInt8(FORMAT_VERSION, 0);
+      header.writeUInt16BE(encryption.active, 1);
+      return concatUnpooled([header, iv, cipher.getAuthTag(), body]);
+    } finally {
+      aadBytes.fill(0);
+      encoded?.fill(0);
+    }
   };
 
   const decryptBytes = (envelope: Uint8Array, context: string): Buffer => {
@@ -147,20 +175,28 @@ export function createSeal(options: SealOptions): Seal {
     const iv = envelope.subarray(HEADER, HEADER + IV_LEN);
     const tag = envelope.subarray(HEADER + IV_LEN, MIN_ENVELOPE_BYTES);
     const decipher = createDecipheriv("aes-256-gcm", key, iv, { authTagLength: TAG_LEN });
-    decipher.setAAD(utf8(context, "aad"));
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(envelope.subarray(MIN_ENVELOPE_BYTES)), decipher.final()]);
+    const aadBytes = utf8(context, "aad");
+    try {
+      decipher.setAAD(aadBytes);
+      decipher.setAuthTag(tag);
+      return concatUnpooled([decipher.update(envelope.subarray(MIN_ENVELOPE_BYTES)), decipher.final()]);
+    } finally {
+      aadBytes.fill(0);
+    }
   };
 
   // Fatal decoding: bytes that are not valid UTF-8 throw instead of turning into U+FFFD.
   const decrypt = (envelope: Uint8Array, context: string): string => {
+    const bytes = decryptBytes(envelope, context);
     try {
-      return strictUtf8.decode(decryptBytes(envelope, context));
+      return strictUtf8.decode(bytes);
     } catch (error) {
       if (error instanceof TypeError && (error as { code?: unknown }).code === "ERR_ENCODING_INVALID_ENCODED_DATA") {
         throw new TypeError("decrypt: plaintext is not valid UTF-8; use decryptBytes", { cause: error });
       }
       throw error;
+    } finally {
+      bytes.fill(0);
     }
   };
 
@@ -169,9 +205,12 @@ export function createSeal(options: SealOptions): Seal {
     if (!domain || domain.includes("\u0000")) throw new Error("lookup domain must be non-empty and contain no NUL");
     const ring = macRing();
     const key = keyFor(ring, version ?? ring.active, "hmac");
-    return createHmac("sha256", key)
-      .update(utf8(`${domain}\u0000${value}`, "lookup domain or value"))
-      .digest();
+    const bytes = utf8(`${domain}\u0000${value}`, "lookup domain or value");
+    try {
+      return createHmac("sha256", key).update(bytes).digest();
+    } finally {
+      bytes.fill(0);
+    }
   };
 
   const needsRotation = (envelope: Uint8Array): boolean => keyVersionOf(envelope) !== encryption.active;
@@ -190,8 +229,16 @@ export function createSeal(options: SealOptions): Seal {
     },
     decryptJson: (envelope: Uint8Array, context: string): unknown => JSON.parse(decrypt(envelope, context)),
     needsRotation,
-    rotate: (envelope: Uint8Array, context: string) =>
-      needsRotation(envelope) ? encrypt(decryptBytes(envelope, context), context) : Buffer.from(envelope),
+    // Authenticate before the no-op copy. Otherwise a current-looking header with the wrong AAD, or a flipped
+    // ciphertext byte, is written back as if rotation had checked it.
+    rotate: (envelope: Uint8Array, context: string) => {
+      const plain = decryptBytes(envelope, context);
+      try {
+        return needsRotation(envelope) ? encrypt(plain, context) : copyOut(envelope);
+      } finally {
+        plain.fill(0);
+      }
+    },
     lookupHash,
     lookupHashes: (domain: string, value: string) => {
       const ring = macRing();

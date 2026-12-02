@@ -7,8 +7,10 @@ export interface Keyring {
 }
 
 /**
- * Key material: raw bytes, or exactly 32 bytes as canonical padded base64 (44 characters ending in `=`, as produced by
- * `randomBytes(32).toString("base64")`). Surrounding whitespace is ignored; anything else is rejected.
+ * Key material: a `Uint8Array` of exactly 32 bytes (a view into a larger buffer is fine), or exactly 32 bytes as
+ * canonical padded base64 (44 characters ending in `=`, as produced by `randomBytes(32).toString("base64")`).
+ * Surrounding whitespace is ignored. Other typed arrays and plain arrays are rejected: `Buffer#set` would take one
+ * byte per element and silently drop the rest.
  */
 export type KeyMaterial = Uint8Array | string;
 
@@ -60,23 +62,41 @@ function decodeKey(material: string, version: number, name: string): Buffer {
   return bytes;
 }
 
+/** Copies exactly 32 bytes into a dedicated allocation, outside Node's shared Buffer pool. */
+function copyKeyBytes(bytes: Uint8Array): Buffer {
+  const key = Buffer.alloc(KEY_BYTES);
+  key.set(bytes);
+  return key;
+}
+
 /**
  * Copies key material into its own `Buffer.alloc` allocation. `Buffer.from` serves small sizes from Node's shared
  * 8 KiB pool, which would put key bytes in the same memory as unrelated Buffers.
+ *
+ * Only a `Uint8Array` is accepted for raw bytes. `Buffer#set` on a `Uint16Array` or a number array uses the element
+ * count, so a length of 32 would silently keep one truncated byte per element.
  */
 function toKey(material: KeyMaterial, version: number, name: string): Buffer {
-  const bytes = typeof material === "string" ? decodeKey(material, version, name) : material;
-  try {
-    if (bytes.length !== KEY_BYTES) {
-      throw new Error(`${name}: key ${String(version)} must be ${String(KEY_BYTES)} bytes`);
+  if (typeof material === "string") {
+    const bytes = decodeKey(material, version, name);
+    try {
+      if (bytes.byteLength !== KEY_BYTES) {
+        throw new Error(`${name}: key ${String(version)} must be ${String(KEY_BYTES)} bytes`);
+      }
+      return copyKeyBytes(bytes);
+    } finally {
+      // The decoded temporary lives in the shared pool: wipe it. Caller-owned bytes are left alone.
+      bytes.fill(0);
     }
-    const key = Buffer.alloc(KEY_BYTES);
-    key.set(bytes);
-    return key;
-  } finally {
-    // The decoded temporary lives in the shared pool: wipe it. Caller-owned bytes are left alone.
-    if (typeof material === "string") bytes.fill(0);
   }
+  if (!(material instanceof Uint8Array)) {
+    throw new Error(`${name}: key ${String(version)} must be bytes`);
+  }
+  if (material.byteLength !== KEY_BYTES) {
+    throw new Error(`${name}: key ${String(version)} must be ${String(KEY_BYTES)} bytes`);
+  }
+  // Copy the view's own bytes, not a neighbouring slice of the underlying buffer.
+  return copyKeyBytes(new Uint8Array(material.buffer, material.byteOffset, material.byteLength));
 }
 
 function checkVersion(version: unknown, name: string): number {

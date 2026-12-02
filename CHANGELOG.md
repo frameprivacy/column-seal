@@ -3,6 +3,37 @@
 All notable changes to this project are documented here. The envelope format is unchanged (`0x01`): every
 ciphertext written by an earlier version still decrypts.
 
+## 0.2.1 - 2026-12-02
+
+### Fixed
+
+- `rotate` verifies the auth tag and AAD even when the envelope already uses the active key. A wrong context or a
+  tampered ciphertext used to be copied through as a successful no-op. A valid current envelope is still returned
+  unchanged, byte for byte.
+- `domainHostname` rejects inputs that collapsed to the wrong host, or to a value that changed if you normalized it
+  again. A backslash is rejected (`example.com\evil.com` used to become `example.com`, because the URL parser treats
+  `\` as `/`). A percent-encoded authority is rejected unless one decode leaves a plain hostname
+  (`%68%74%74%70://evil.com` used to become `http`; `example%2ecom` still becomes `example.com`; a second round of
+  encoding such as `example%252ecom` is rejected). Dot-only names and empty labels (`..`, `.example.com`,
+  `sub..example.com`) are rejected (`..` used to return `.`). Every trailing dot is removed, so `example.com.` and
+  `example.com..` both return `example.com`, and the result is stable if you run the function again. Ordinary hosts
+  and `http(s)` URLs are unchanged.
+- Lone surrogates now throw in `sha256`, `normalizeIdentifier`, `canonicalPhone`, `domainHostname`, `lookupKey`, and
+  `maskIdentifier`. `sha256` used to hash them as U+FFFD, so different strings collided, and the other helpers used to
+  keep or strip the surrogate. Well-formed strings hash and normalize as before.
+- An unknown identifier kind throws a `TypeError` from `normalizeIdentifier`, `lookupKey`, and `maskIdentifier`.
+  `normalizeIdentifier` and `maskIdentifier` used to return `undefined`.
+- Raw key material must be a `Uint8Array` of exactly 32 bytes. A `Uint16Array` or a plain array whose length was 32
+  used to be accepted and silently truncated to 32 bytes. A 32-byte subarray view still loads, and base64 keys are
+  unchanged.
+- Envelopes and decrypted plaintext are copied out of Node's shared `Buffer` pool, and the temporary copies are wiped.
+  Key bytes were already handled this way. The envelope bytes are unchanged, and a `Uint8Array` you pass to `encrypt`
+  is not wiped.
+
+### Changed
+
+- Development dependencies are updated. The published package still has no runtime dependencies.
+
 ## 0.2.0 - 2026-11-02
 
 First release on npm as `@frame-labs/column-seal`.
