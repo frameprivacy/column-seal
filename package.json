@@ -3,7 +3,7 @@
   "version": "0.2.1",
   "description": "Versioned AES-256-GCM envelopes, key rotation and HMAC blind indexes for encrypting database columns in Node.js.",
   "license": "MIT",
-  "author": "Frame <frameprivacy@proton.me>",
+  "author": "Frame Labs Inc. <frameprivacy@proton.me>",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/frameprivacy/column-seal.git"
