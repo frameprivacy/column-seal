@@ -182,4 +182,4 @@ npm run format:check && npm run lint && npm run typecheck && npm run build && np
 
 ## License
 
-[MIT](LICENSE) © 2026 Frame
+[MIT](LICENSE) © 2026 Frame Labs Inc.
